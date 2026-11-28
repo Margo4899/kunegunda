@@ -12,7 +12,7 @@ from flask import Flask, request
 import vk_api
 
 from .phrases import NAMES_PATTERN
-from .toxic_words import check_toxicity
+from .toxic_words import check_toxicity, check_kindness
 
 app = Flask(__name__)
 
@@ -190,6 +190,29 @@ def add_toxicity_point(peer_id, user_id, points=1):
         conn.rollback()
         print("=========================================================\n")
         return 0
+    finally:
+        conn.close()
+
+def take_toxicity_points(peer_id, user_id, points):
+    """Списывает баллы за вежливость (не ниже нуля). Возвращает (было, стало)."""
+    conn = get_db_connection()
+    if not conn:
+        return 0, 0
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT score FROM toxicity_stats WHERE peer_id = %s AND user_id = %s;", (peer_id, user_id))
+            row = cur.fetchone()
+            old = row[0] if row else 0
+            new = max(0, old - points)
+            if row and new != old:
+                cur.execute("UPDATE toxicity_stats SET score = %s WHERE peer_id = %s AND user_id = %s;", (new, peer_id, user_id))
+                conn.commit()
+            print(f"🍬 [БД] Штраф за милоту {user_id}: {old} -> {new}")
+            return old, new
+    except Exception as e:
+        print(f"❌ [БД] Не удалось списать баллы: {e}")
+        conn.rollback()
+        return 0, 0
     finally:
         conn.close()
 
@@ -444,7 +467,19 @@ SYSTEM_INSTRUCTION = (
     "и по-хамски, в тему его сообщения: подхвати его слова и переверни их против него, "
     "как острая дворовая девчонка, которой палец в рот не клади. Обращаться можно только к автору ПОСЛЕДНЕГО сообщения (его имя дано), имена из предыдущих сообщений для обращения не используй. "
     "Без мата, без угроз и без оскорблений внешности и семьи. Каждый раз по-новому, никаких 'фиксирую наезд'.\n"
-    "Если это не наезд, ответь одним словом: НЕ_ТОКСИК"
+    "Хамулька НЕ ОДОБРЯЕТ вежливость и милоту: спасибо, пожалуйста, извини, добрые пожелания, комплименты, "
+    "нежности, обнимашки, сердечки, признания в любви, сюсюканье. Если последнее сообщение искренне вежливое или милое "
+    "и в нем нет наезда, ответь строго одной строкой:\n"
+    "МИЛОТА | сила 1-3 | на кого | комментарий\n"
+    "сила: 1 обычная вежливость (спасибо, пожалуйста, извини, доброе утро), 2 комплименты и нежности "
+    "(нравишься, умничка, солнышко, обнимаю, сердечки), 3 признание в любви или целое море сюсюканья.\n"
+    "на кого: кому досталась доброта, в винительном падеже, или 'участников чата'.\n"
+    "комментарий: одно-два предложения, до 30 слов, сначала 1-2 эмодзи. Хамулька брезгливо ворчит, "
+    "что терпеть не может эти сопли и сладости, дразнит автора, подхватывает его слова и списывает баллы. "
+    "Смешно, а не обидно, без мата. Каждый раз по-новому.\n"
+    "Сарказм и издевка под видом вежливости ('спасибо, капитан очевидность', 'ну ты прям гений') — это ТОКСИК. "
+    "Если в сообщении есть и наезд, и вежливость, это ТОКСИК.\n"
+    "Если это не наезд и не милота, ответь одним словом: НЕ_ТОКСИК"
 )
 
 def parse_ai(full_content):
@@ -455,7 +490,8 @@ def parse_ai(full_content):
         return False, "участников чата", "", 0
     line = next((l for l in full_content.splitlines() if "|" in l), full_content)
     parts = [p.strip() for p in line.split("|")]
-    if parts and "ТОКСИК" in parts[0].upper():
+    kind = bool(parts) and "МИЛОТ" in parts[0].upper()
+    if parts and ("ТОКСИК" in parts[0].upper() or kind):
         parts = parts[1:]
     power = 1
     if parts and re.fullmatch(r"(сила\s*)?[123]", parts[0].lower()):
@@ -469,7 +505,7 @@ def parse_ai(full_content):
         return None
     target = re.sub(r"^на\s+", "", target, flags=re.IGNORECASE).strip(" '\"") or "участников чата"
     comment = one_sentence(comment)
-    return True, target, comment, power
+    return ("kind" if kind else True), target, comment, power
 
 def one_sentence(text, max_sentences=2):
     """Оставляем не больше двух предложений (эмодзи в начале и в конце сохраняются)."""
@@ -564,6 +600,8 @@ def analyze_and_generate_response(text, peer_id=None, from_id=None, level=None):
         text += "\n(тут хамство или нахальство: это наезд, сила 1)"
     elif level == "strong":
         text += "\n(тут мат или оскорбление: это наезд)"
+    elif level and str(level).startswith("kind"):
+        text += f"\n(тут вежливые или милые слова: если это не сарказм и не наезд, это МИЛОТА, сила не меньше {level[-1]})"
     result = (ask_gemini(text) if GEMINI_API_KEY else None) or ask_groq(text)
     if result:
         return result
@@ -627,6 +665,11 @@ def rules_text(peer_id):
         "🌶️🌶️🌶️ жестко\n\n"
         "🎖 Звания\n"
         f"{ranks}\n\n"
+        "🍬 Штраф за милоту\n"
+        "Хамулька не одобряет вежливость и нежности: спасибо, пожалуйста, комплименты, сердечки, признания в любви.\n"
+        "🍬 вежливость −1\n"
+        "🍬🍬 нежности и комплименты −2\n"
+        "🍬🍬🍬 признание в любви −3\n\n"
         "⚡ Комбо\n"
         "3 наезда подряд за 3 минуты — КОМБО!\n\n"
         "👑 Медаль хамства\n"
@@ -1076,16 +1119,33 @@ def process_message_async(text, peer_id, from_id, late=0, cmid=None, reply_to=No
     remember_chat(peer_id, from_id, text)
     has_name = bool(NAMES_PATTERN.search(text))
     level = check_toxicity(text)
-    if not has_name and not level:
+    kind_level = check_kindness(text) if from_id > 0 else 0   # ботов за вежливость не штрафуем
+    if not has_name and not level and not kind_level:
         return
-    print(f"🔍 [Анализ] имя={has_name}, грубость={level or 'нет'}")
+    print(f"🔍 [Анализ] имя={has_name}, грубость={level or 'нет'}, милота={kind_level}")
 
-    result = analyze_and_generate_response(text, peer_id, from_id, level)
+    hint = level if level in ("strong", "mild") else (f"kind{kind_level}" if kind_level else level)
+    result = analyze_and_generate_response(text, peer_id, from_id, hint)
     if result:
         is_toxic, target_name, ai_comment, power = result
     else:
         is_toxic, target_name, ai_comment = level in ("strong", "mild"), "участников чата", random.choice(FALLBACK_COMMENTS)
         power = 2 if level == "strong" else 1
+        if not is_toxic and kind_level:
+            is_toxic, ai_comment, power = "kind", random.choice(KIND_FALLBACK), kind_level
+
+    # Вежливость и милота: Хамулька не одобряет и списывает баллы
+    if is_toxic == "kind" and level in ("strong", "mild"):
+        # вежливое слово рядом с хамством ("спасибо, дура") — это наезд
+        is_toxic, ai_comment, power = True, random.choice(FALLBACK_COMMENTS), (2 if level == "strong" else 1)
+    elif is_toxic == "kind" or (not is_toxic and kind_level and level not in ("strong", "mild")):
+        if from_id < 0:
+            return
+        if is_toxic != "kind":   # нейросеть промолчала, но милые слова есть
+            ai_comment, target_name, power = random.choice(KIND_FALLBACK), "участников чата", kind_level
+        punish_kindness(text, peer_id, from_id, cmid, reply_to, target_name, ai_comment,
+                        max(1, min(3, max(int(power or 1), kind_level))))
+        return
 
     # Сам на себя наехать нельзя: "я дура", "ну я и тормоз", или нейросеть указала на автора
     self_talk = is_self_talk(text)
@@ -1138,6 +1198,49 @@ def process_message_async(text, peer_id, from_id, late=0, cmid=None, reply_to=No
             lines.append(f"🎯 До звания «{nr[2]}» осталось {nr[0] - user_count}")
     send_message(peer_id, "\n".join(lines), reply_to_cmid=cmid)
     check_legend(peer_id, from_id, user_count)
+
+
+KIND_FALLBACK = [
+    "🤢 Фу, сколько сиропа! Хамулька такое не одобряет, баллы списаны.",
+    "🍬 Опять эти сопли в сахаре? У меня от вашей вежливости зубы болят.",
+    "🙄 Вежливость в моей беседе? Срочно списываю баллы, пока это не заразно.",
+    "🧸 Ой, какие мы милые. Банк хамства плачет и худеет.",
+    "🤮 Слишком сладко, меня сейчас стошнит розовыми бантиками.",
+    "😤 Ты сюда пришел дружить? Минус баллы, иди подумай над своим поведением.",
+]
+KIND_MARKS = {1: "🍬", 2: "🍬🍬", 3: "🍬🍬🍬"}
+KIND_COOLDOWN = 90   # секунд: одного человека штрафуем за милоту не чаще раза в полторы минуты
+_kind_last = {}
+
+def punish_kindness(text, peer_id, from_id, cmid, reply_to, target_name, comment, power):
+    now = time.time()
+    if now - _kind_last.get((peer_id, from_id), 0) < KIND_COOLDOWN:
+        print("🍬 [Милота] Недавно уже штрафовали этого человека, пропускаем")
+        return
+    _kind_last[(peer_id, from_id)] = now
+    addressee = addressee_from_text(text, from_id, reply_to)
+    if addressee:
+        target_name = addressee
+    elif is_self_talk(text):
+        target_name = "самого себя"
+    elif is_self_target(target_name, from_id):
+        victim = last_other_speaker(peer_id, from_id)
+        target_name = victim if victim and not is_self_target(victim, from_id) else "участников чата"
+    old, new = take_toxicity_points(peer_id, from_id, power)
+    combo = bump_combo(peer_id, ("kind", from_id))
+    target_line = "на всю беседу" if target_name in ("участников чата", None, "") else f"на {target_name}"
+    lines = [comment or random.choice(KIND_FALLBACK), "",
+             f"🤢 {mention(from_id)} → сироп {target_line} {KIND_MARKS.get(power, '🍬')}"]
+    if old == 0:
+        lines.append("🏦 Банк хамства: 0 · списывать нечего, но я все записала 👀")
+    else:
+        rank = rank_for(new)
+        lines.append(f"🏦 Банк хамства: {new} (−{old - new}) · {rank[1]} {rank[2]}")
+        if rank != rank_for(old):
+            lines.append(f"📉 ЗВАНИЕ ПОНИЖЕНО: {rank[1]} {rank[2]}")
+    if combo >= 3:
+        lines.append(f"🍭 САХАРНОЕ КОМБО x{combo}! Хамулька сейчас слипнется")
+    send_message(peer_id, "\n".join(lines), reply_to_cmid=cmid)
 
 
 def resend_medal_photo(peer_id):
