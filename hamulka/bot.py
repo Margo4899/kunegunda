@@ -1119,7 +1119,7 @@ def process_message_async(text, peer_id, from_id, late=0, cmid=None, reply_to=No
     remember_chat(peer_id, from_id, text)
     has_name = bool(NAMES_PATTERN.search(text))
     level = check_toxicity(text)
-    kind_level = check_kindness(text) if from_id > 0 else 0   # ботов за вежливость не штрафуем
+    kind_level = check_kindness(text)
     if not has_name and not level and not kind_level:
         return
     print(f"🔍 [Анализ] имя={has_name}, грубость={level or 'нет'}, милота={kind_level}")
@@ -1139,8 +1139,6 @@ def process_message_async(text, peer_id, from_id, late=0, cmid=None, reply_to=No
         # вежливое слово рядом с хамством ("спасибо, дура") — это наезд
         is_toxic, ai_comment, power = True, random.choice(FALLBACK_COMMENTS), (2 if level == "strong" else 1)
     elif is_toxic == "kind" or (not is_toxic and kind_level and level not in ("strong", "mild")):
-        if from_id < 0:
-            return
         if is_toxic != "kind":   # нейросеть промолчала, но милые слова есть
             ai_comment, target_name, power = random.choice(KIND_FALLBACK), "участников чата", kind_level
         punish_kindness(text, peer_id, from_id, cmid, reply_to, target_name, ai_comment,
