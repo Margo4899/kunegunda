@@ -125,13 +125,6 @@ def init_db_structure():
                     PRIMARY KEY (peer_id, award)
                 );
             """)
-            # боты в банке хамства не участвуют: убираем их старые баллы и медали
-            cur.execute("DELETE FROM toxicity_stats WHERE user_id < 0;")
-            removed = cur.rowcount
-            cur.execute("DELETE FROM toxicity_awards WHERE user_id < 0;")
-            removed += cur.rowcount
-            if removed:
-                print(f"🤖 [БД] Убрала ботов из банка хамства: {removed} записей")
             conn.commit()
             print("✅ [БД-ИНИЦИАЛИЗА] Таблицы toxicity_stats и toxicity_awards проверены/созданы.")
     except Exception as e:
@@ -233,7 +226,7 @@ def get_top_users(peer_id):
         with conn.cursor() as cur:
             cur.execute("""
                 SELECT user_id, score FROM toxicity_stats
-                WHERE peer_id = %s AND user_id > 0 AND score > 0
+                WHERE peer_id = %s
                 ORDER BY score DESC
                 LIMIT 10;
             """, (peer_id,))
@@ -1094,20 +1087,9 @@ def is_self_target(target_name, from_id):
     # имя в любом падеже: Данил / Данила / Даниле, Маша / Машу
     return len(first) >= 3 and t.split()[0][:max(3, len(first) - 1)] == first[:max(3, len(first) - 1)]
 
-# Боты, которые сидят на обычных страницах ВК (id), их тоже не считаем. Можно дописать в HAM_IGNORE_IDS через запятую
-IGNORED_USER_IDS = {int(x) for x in re.findall(r"\d+", os.environ.get("HAM_IGNORE_IDS", ""))}
-
 def process_message_async(text, peer_id, from_id, late=0, cmid=None, reply_to=None):
     print(f"\n📩 [НОВОЕ СООБЩЕНИЕ] peer_id={peer_id}, from_id={from_id}, текст: '{text}'")
-    if from_id < 0:
-        # боты (Кунегунда, ГигаЧат и др.) не получают баллов ни за хамство, ни за вежливость,
-        # но их сообщения нужны нейросети, чтобы понимать, кто кому отвечает
-        if -from_id != own_group_id():
-            remember_chat(peer_id, from_id, text)
-        return
-    if from_id in IGNORED_USER_IDS:
-        print(f"🤖 [Бот] {from_id} в списке ботов, не считаем")
-        remember_chat(peer_id, from_id, text)
+    if from_id < 0 and -from_id == own_group_id():
         return
     if late > STALE_COMMAND_SEC and text.strip().lower().startswith(("!", "/")):
         print("⏰ Старая команда, пропускаем")
