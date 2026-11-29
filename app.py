@@ -67,7 +67,7 @@ MODELS_FALLBACK = [
 
 FALLBACK_RESPONSES = [
     "хрустальный шар под диван закатился, приди позже, когда вымету пыль.",
-    "туман застлал мои очи, свечи погасли, приходи чуть позже.",
+    "туман закрыл мне глаза, свечи погасли, приходи чуть позже.",
     "духи аватарии ушли на перерыв, даже карты отказываются шептаться.",
     "перст судьбы устал указывать, зайди позже, когда карты остынут.",
     "зелье пока кипит, не могу разглядеть твоё будущее, зайди через часок."
@@ -196,6 +196,35 @@ def _check_limit(user_id):
         print(f"❌ [SUPABASE ОШИБКА]: {e}")
         traceback.print_exc()
         return True
+
+def refund_limit(user_id):
+    """Нейросети не ответили: возвращаем потраченное гадание."""
+    if str(user_id) in LIMIT_EXEMPT_IDS or not supabase:
+        return
+    try:
+        today = msk_now().strftime("%Y-%m-%d")
+        res = supabase.table("user_limits").select("*").eq("user_id", user_id).execute()
+        if res.data and str(res.data[0].get("last_date")) == today:
+            count = max(0, (res.data[0].get("count") or 0) - 1)
+            supabase.table("user_limits").update({"count": count}).eq("user_id", user_id).execute()
+            print(f"↩️ [ЛИМИТ] Вернула гадание {user_id}: теперь {count}")
+    except Exception as e:
+        print(f"⚠️ [ЛИМИТ] Не удалось вернуть гадание: {e}")
+
+AI_DOWN_FORTUNE = [
+    "{name}духи аватарии сейчас не отвечают, шар молчит. гадание не потратилось, попробуй чуть позже 🔮",
+    "{name}свечи погасли от сквозняка, карты не читаются. гадание я тебе не засчитала, приходи чуть позже 🕯",
+    "{name}шар затянуло туманом, ничего не вижу. гадание осталось за тобой, загляни чуть позже 🌫",
+]
+
+NEWCOMER_OFFLINE_FORTUNES = [
+    "уже на этой неделе тебя позовут на клубный челлендж, и ты кинешь торт точнее всех.",
+    "скоро кто-то из беседы пришлет тебе мем, и ты будешь смеяться до икоты.",
+    "здесь у тебя появится друг, с которым вы вместе застрянете в лабиринте и даже не расстроитесь.",
+    "очень скоро тебе подарят первый подарок в аватарии, и ты будешь гадать, от кого он.",
+    "в этой беседе ты найдешь компанию для гонок на серфах и хоть раз придешь первым.",
+    "скоро тебя позовут в клуб на танцпол, и диджей поставит твою любимую песню.",
+]
 
 # --- 3. ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
 def load_avataria_facts():
@@ -595,6 +624,13 @@ LOVE_TWIST_PLOTS = {
     "overheat": "шар от такого запроса перегрелся и задымился, пару разглядеть невозможно; смешно опиши, что успела увидеть до этого.",
     "everyone": "шар не смог выбрать одного и показал, что сегодня его любит вся беседа сразу, будто у него гарем поклонников.",
 }
+LOVE_TWIST_OFFLINE = {
+    "alone": "карты разложились веером и все отвернулись. сегодня ты гордая одиночка аватарии, и это звучит величественно.",
+    "self": "сегодня ты влюбишься в свое отражение в салоне красоты, и, честно говоря, есть за что.",
+    "later": "твоя пара уже в пути, но застряла в лабиринте и спрашивает дорогу у куста. жди, она придет.",
+    "overheat": "шар задымился, я успела разглядеть только сердечко и чей-то ник на букву, а дальше один пар.",
+    "everyone": "шар не смог выбрать одного: сегодня тебя тайно обожает вся беседа сразу.",
+}
 LOVE_OBJECTS = [
     "статуя куста Иннокентия", "фонтан желаний", "качели у пальмы", "диско-шар в клубе", "холодильник в кулинарии",
     "зеркало в салоне красоты", "батискаф Марко", "сундук из лабиринта", "мусорный пакет из квартиры Саши",
@@ -730,12 +766,40 @@ def ask_gemini(model_name, system_instruction, user_prompt):
     text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
     return text, cand.get("finishReason")
 
+# Модели, у которых кончился лимит: не стучимся к ним зря до сброса
+_model_blocked = {}   # имя модели -> время (time.time()), до которого ее пропускаем
+
+def block_model_if_limited(model_name, err):
+    msg = str(err).lower()
+    if not any(k in msg for k in ("429", "quota", "resource_exhausted", "rate limit", "rate_limit", "too many")):
+        return
+    now = datetime.now(timezone.utc)
+    if any(k in msg for k in ("perday", "per day", "per_day", "daily", "tokens per day", "tpd", "rpd")):
+        # дневной лимит Gemini сбрасывается в полночь по Тихоокеанскому времени (около 08:00 UTC)
+        reset = now.replace(hour=8, minute=5, second=0, microsecond=0)
+        if reset <= now:
+            reset += timedelta(days=1)
+        until = reset.timestamp()
+    else:
+        until = time.time() + 70   # минутный лимит: пропускаем чуть больше минуты
+    _model_blocked[model_name] = until
+    print(f"⛔ [ЛИМИТ] {model_name} пропускаю до {datetime.fromtimestamp(until, timezone.utc):%d.%m %H:%M} UTC")
+
+def model_ready(model_name):
+    return _model_blocked.get(model_name, 0) <= time.time()
+
+def ai_failed(text):
+    """Нейросети не ответили и вернулась заготовка «шар закатился»."""
+    return not text or text in FALLBACK_RESPONSES
+
 def generate_ai_response(system_instruction, user_prompt, max_sentences=2, max_chars=None, names=(), min_sentences=1):
     system_instruction += "\nотвечай только на русском языке, без иностранных слов и иероглифов. не используй markdown, звездочки и списки."
 
     # 1. Сначала Gemini: лучше всех пишет по-русски
     if GEMINI_API_KEY:
         for model_name in GEMINI_MODELS:
+            if not model_ready(model_name):
+                continue
             for attempt in range(3):
                 try:
                     print(f"🤖 [GEMINI] Запрос к модели {model_name} (попытка {attempt + 1})...")
@@ -748,10 +812,12 @@ def generate_ai_response(system_instruction, user_prompt, max_sentences=2, max_c
                     print(f"⚠️ [GEMINI] Плохой ответ от {model_name} (finish={finish})")
                 except Exception as e:
                     print(f"❌ [GEMINI ОШИБКА ({model_name})]: {e}")
+                    block_model_if_limited(model_name, e)
                     break
 
     # 2. Запасной вариант: Groq
-    return tidy_archaic(generate_groq_response(system_instruction, user_prompt, max_sentences, max_chars, names, min_sentences))
+    reply = generate_groq_response(system_instruction, user_prompt, max_sentences, max_chars, names, min_sentences)
+    return reply if reply in FALLBACK_RESPONSES else tidy_archaic(reply)
 
 def generate_groq_response(system_instruction, user_prompt, max_sentences=2, max_chars=None, names=(), min_sentences=1):
     if not groq_client:
@@ -759,6 +825,8 @@ def generate_groq_response(system_instruction, user_prompt, max_sentences=2, max
         return random.choice(FALLBACK_RESPONSES)
 
     for model_name in MODELS_FALLBACK:
+        if not model_ready(model_name):
+            continue
         for attempt in range(3):
             try:
                 print(f"🤖 [GROQ] Запрос к модели {model_name} (попытка {attempt + 1})...")
@@ -785,6 +853,7 @@ def generate_groq_response(system_instruction, user_prompt, max_sentences=2, max
                 print(f"⚠️ [GROQ] Плохой ответ от {model_name} (finish_reason={choice.finish_reason})")
             except Exception as e:
                 print(f"❌ [GROQ ОШИБКА ({model_name})]: {e}")
+                block_model_if_limited(model_name, e)
                 break  # модель недоступна, переходим к следующей
 
     print("⚠️ [GROQ] Ни одна модель не дала нормальный ответ, выдаем случайный фолбэк.")
@@ -1449,6 +1518,9 @@ def handle_love(peer_id, from_id, cmid):
             {avoid_repeats_rule(from_id)}
             """
         reply = generate_ai_response(sys_prompt, "найди мне пару дня.", max_sentences=2, max_chars=300, names=(name, last_name))
+        if ai_failed(reply):
+            reply = (f"сегодня твое сердце украдет {obj}. роман будет бурный, хоть и очень молчаливый." if twist == "object"
+                     else LOVE_TWIST_OFFLINE[twist])
         reply = fix_gender_words(reply, sex)
         remember_reply(from_id, reply)
         text = f"{header}\n{who_tag}, {reply}"
@@ -1499,6 +1571,10 @@ def handle_love(peer_id, from_id, cmid):
             """
     reply = generate_ai_response(sys_prompt, "найди нам пару дня.", max_sentences=2, max_chars=300,
                                  names=(name, last_name, pname, plast))
+    if ai_failed(reply):
+        # нейросети молчат: берем готовый сюжет, без имен (пару покажет заголовок)
+        print("⚠️ [ПАРА ДНЯ] Нейросети не ответили, беру готовый сюжет")
+        reply = "карты шепчут: " + pick_fresh("love_scenario", LOVE_SCENARIOS, keep=20) + "."
     remember_reply(from_id, reply)
     reply = tag_person(reply, from_id, (name, last_name), prepend=False)
     if not npc:
@@ -1555,6 +1631,8 @@ def process_event_async(data):
                 """
                 usr_prompt = "тебя только что добавили в беседу, поприветствуй всех и коротко представься, 2 предложения."
                 intro = generate_ai_response(sys_prompt, usr_prompt, max_sentences=2, max_chars=260)
+                if ai_failed(intro):
+                    intro = "привет всем! я гадалка кунегунда, долго жила в пещерах тропикании и пришла к вам гадать про аватарию."
                 reply = f"@all 🔮 {intro}\n\n" + BOT_HELP_TEXT
                 send_vk_message(peer_id, reply)
                 return
@@ -1584,6 +1662,10 @@ def process_event_async(data):
             """
             hello = generate_ai_response(hello_prompt, f"новичка зовут {user_name}, поприветствуй, упомяни беседу и расскажи, кто ты и откуда.",
                                          max_sentences=2, max_chars=200, names=(user_name, user_last), min_sentences=2)
+            if ai_failed(hello):
+                where = f"в беседе «{chat_title}»" if chat_title else "в нашей беседе"
+                hello = (f"привет, {user_name}, рада видеть тебя {where}! я гадалка кунегунда, "
+                         f"долго жила в пещерах тропикании и вылезла к людям, чтобы помогать магией.")
             hello = fix_gender_words(hello, user_sex)
             screen = get_screen_name(invited_id) if invited_id > 0 else ""
             # у кого нет короткого адреса (id123...), того отмечаем по имени, а не "@id123"
@@ -1612,6 +1694,8 @@ def process_event_async(data):
             """
             fortune = generate_ai_response(fortune_prompt, "сделай новичку приветственное гадание про эту беседу.",
                                            max_sentences=2, max_chars=190, names=(user_name, user_last))
+            if ai_failed(fortune):
+                fortune = random.choice(NEWCOMER_OFFLINE_FORTUNES)
             fortune = strip_leading_name(fortune, user_name)
             fortune = tidy_newcomer_text(fortune, user_name)
             fortune = fix_gender_words(fortune, user_sex)
@@ -1733,10 +1817,19 @@ def process_event_async(data):
 
             codes = codes_of(from_id)
             reply, lore, gossip_name = one_fortune()
+            if ai_failed(reply):
+                # нейросети не ответили (лимиты кончились): гадание не тратим
+                refund_limit(from_id)
+                down = random.choice(AI_DOWN_FORTUNE).format(name=f"{mention(from_id, name)}, " if name else "")
+                print("⚠️ [ГАДАНИЕ] Нейросети не ответили, гадание вернула")
+                if not (placeholder_cmid and edit_vk_message(peer_id, placeholder_cmid, down)):
+                    send_vk_message(peer_id, down, reply_to_cmid=cmid)
+                return
             if "double" in codes:
                 reply2, _l, _g = one_fortune()
-                reply2 = strip_leading_name(reply2, name)
-                reply = f"{reply}\n\n⏳ и второе предсказание: {reply2}"
+                if not ai_failed(reply2):
+                    reply2 = strip_leading_name(reply2, name)
+                    reply = f"{reply}\n\n⏳ и второе предсказание: {reply2}"
             reply = tag_person(reply, from_id, (name, last_name))
             reply = apply_gift_extras(reply, codes, peer_id, from_id, sex, gossip_name)
             if lore:
@@ -2022,6 +2115,8 @@ def give_gift(peer_id, forced_user=None, retry=0, intro=False):
         можно с легкой улыбкой, но без глупостей и без того, что к беседе не относится. настроение: {tone}.
         не перечисляй механику и цифры, название не повторяй, обращайся ко всем на вы.
         """, "расскажи легенду артефакта.", max_sentences=2, max_chars=240)
+    if ai_failed(story):
+        story = a["story"][:1].upper() + a["story"][1:] + ". теперь он ваш на сутки."
     photo = upload_card(peer_id, artifact)
     if not photo:
         # без картинки дар не отправляем: попробуем позже
